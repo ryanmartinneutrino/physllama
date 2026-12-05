@@ -304,11 +304,22 @@ function samplingDetails(device, disabled) {
   }
   return `<div class="sampling-detail"><span class="sampling-heading">Sampling</span>${control}${maximum}${how ? `<p>${how}</p>` : ''}</div>`;
 }
+let calibratingId = null;
+function calibrationDetails(device, disabled) {
+  const c = device.calibration;
+  const running = calibratingId === device.id;
+  return `<div class="calibration">
+      <button class="button calibrate-button" data-device-action="calibrate" ${disabled || (c.available === false ? 'disabled' : '')} title="${esc(c.help || '')}">${running ? (c.kind === 'device' ? 'Calibrating… keep still' : 'Zeroing… keep still') : esc(c.label)}</button>
+      ${c.clearable ? `<button class="text-button" data-device-action="clear-calibration" ${disabled}>Clear</button>` : ''}
+      <p class="${c.calibrated ? 'calibrated' : 'muted'}">${esc(c.status)}</p>
+      ${!c.calibrated && c.help ? `<p class="muted">${esc(c.help)}</p>` : ''}
+    </div>`;
+}
 function renderDevices() {
   // Don't replace a period input while someone is typing in it.
   if (document.activeElement?.matches?.('#devices .period-input')) return;
   const rates = state.devices.filter(d => d.timing === 'polled').map(d => achievedRate(d.id)?.hz.toFixed(1));
-  const signature = JSON.stringify([state.devices, state.saved_devices, state.recording, busy, offline, connection, rates, [...plottedIds()]]);
+  const signature = JSON.stringify([state.devices, state.saved_devices, state.recording, busy, offline, connection, rates, [...plottedIds()], calibratingId]);
   if (signature === deviceSignature) return;
   deviceSignature = signature;
   const saved = new Map((state.saved_devices || []).map(d => [d.id, d]));
@@ -331,6 +342,7 @@ function renderDevices() {
       ${d.owned && !d.connected ? `<button class="text-button" data-device-action="disconnect" ${disabled}>Release device</button>` : ''}
       <button class="text-button rename-device" data-device-action="rename" ${disabled || (d.owned === false ? 'disabled' : '')}>Rename device</button>
       ${d.connected && !d.demo ? `<button class="battery-button" data-device-action="battery" ${disabled} title="Refresh battery while collection is stopped">▰ ${d.battery == null ? 'Battery unavailable' : `${d.battery}%${d.charging ? ' · charging' : ''}`} · refresh</button>` : ''}
+      ${d.connected && d.calibration ? calibrationDetails(d, disabled) : ''}
       ${d.connected ? `<p class="small muted">${d.sensors.filter(s => s.supported).length} sensor channels · recorded even when not plotted.</p>` : ''}
       ${d.connected ? samplingDetails(d, disabled) : ''}
       ${d.connected && d.acquisition_note ? `<p class="device-warning">${esc(d.acquisition_note)}</p>` : ''}
@@ -358,6 +370,10 @@ $('#devices').addEventListener('click', event => {
     $('#rename-error').textContent = '';
     $('#rename-dialog').showModal();
     $('#device-name').focus();
+  } else if (button.dataset.deviceAction === 'calibrate') {
+    if (busy || connecting()) return;
+    calibratingId = id;
+    action('calibrate', {device_id: id}).finally(() => { calibratingId = null; renderDevices(); });
   } else action(button.dataset.deviceAction, {device_id: id});
 });
 $('#rename-form').addEventListener('submit', async event => {

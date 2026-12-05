@@ -7,10 +7,12 @@ import asyncio
 import copy
 import math
 import queue
+import re
 import threading
 import time
 import uuid
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 from .devices.base import InputDevice, Reading
 from .devices.demo import DemoDevice
@@ -21,6 +23,12 @@ from . import experiment_file
 
 MAX_POINTS = 250_000
 DEFAULT_PERIOD_MS = 50
+# Channels PhysLlama can zero in software (as Graphical Analysis and SPARKvue
+# do): force and angular velocity read zero when unloaded or at rest.
+# Acceleration is never zeroed (gravity), nor anything else.
+ZEROABLE = re.compile(r'force|gyro|angular\s*velocity', re.IGNORECASE)
+ZERO_SECONDS = 1.0
+ZERO_MIN_SAMPLES = 3
 
 
 def default_period(device):
@@ -53,6 +61,7 @@ class Lab:
         self.sample_times = set()  # Unique (run, timestamp) pairs, across channels.
         self.recording = False
         self.periods = {}  # Sampling interval in ms for each device.
+        self.zeros = {}  # Software zero offsets: {device_id: {channel number: offset}}.
         # Devices from a loaded experiment file that have not reconnected yet;
         # their saved channels and interval apply when they connect.
         self.saved_devices = {}
@@ -148,6 +157,7 @@ class Lab:
             raise ValueError('Device not found. Search again.')
         device = self.devices[device_id]
         if not device.connected:
+            self.zeros.pop(device_id, None)  # A fresh connection starts unzeroed.
             try:
                 self.connection_progress(status='connecting', device_id=device_id,
                                          message=f'Connecting to {device.name}…')
@@ -177,6 +187,7 @@ class Lab:
         if device_id not in self.devices:
             raise ValueError('Device not found.')
         self.devices[device_id].close()
+        self.zeros.pop(device_id, None)
         return self.snapshot()
 
     def attach(self, device):
@@ -191,6 +202,94 @@ class Lab:
         del self.devices[device_id]
         self.selected.pop(device_id, None)
         self.periods.pop(device_id, None)
+        return self.snapshot()
+
+    # ---- calibration and zeroing
+    def zeroable(self, device):
+        """Channels this Lab zeroes in software, unless the device calibrates itself."""
+        if hasattr(device, 'calibrate'):
+            return []
+        return [s for s in device.sensors if s['supported'] and ZEROABLE.search(s['name'])]
+
+    def calibration_info(self, device):
+        if not device.connected or device.demo:
+            return None
+        if hasattr(device, 'calibrate'):
+            return getattr(device, 'calibration', None)
+        channels = self.zeroable(device)
+        if not channels:
+            return None
+        zeros = self.zeros.get(device.id, {})
+        units = {s['number']: s for s in channels}
+        kinds = sorted({'force' if 'force' in s['name'].lower() else 'gyro' for s in channels})
+        label = 'Zero ' + ' and '.join('force' if k == 'force' else 'angular velocity' for k in kinds)
+        return dict(label=label, kind='software',
+                    help='Unload the force sensor and keep the device still, then zero. '
+                         'PhysLlama averages about one second and subtracts it from later readings '
+                         'until you clear it or disconnect.',
+                    status=('Zeroed: ' + ', '.join(f"{units[n]['name']} (offset {v:.4g} {units[n]['unit']})"
+                                                    for n, v in zeros.items()) if zeros else 'Not zeroed'),
+                    calibrated=bool(zeros), clearable=bool(zeros))
+
+    def calibrate(self, device_id):
+        self.require_idle()
+        device = self.devices.get(device_id)
+        if not device or not device.connected:
+            raise ValueError('Connect the device first.')
+        if hasattr(device, 'calibrate'):
+            device.calibrate()
+            return self.snapshot()
+        channels = self.zeroable(device)
+        if not channels:
+            raise ValueError(f'{device.name} has no channels that can be zeroed.')
+        # Mutually exclusive channels (e.g. alternative force ranges) can't be
+        # recorded together: prefer the ones currently plotted/selected.
+        selected = self.selected.get(device_id, [])
+        chosen = []
+        for sensor in sorted(channels, key=lambda s: s['number'] not in selected):
+            if not any(sensor['number'] in c['excluded_channels'] or c['number'] in sensor['excluded_channels']
+                       for c in chosen):
+                chosen.append(sensor)
+        period = self.periods.get(device_id) or default_period(device)
+        step = max([c['step_ms'] for c in chosen if c['step_ms'] > 0], default=0)
+        if (not all(c['minimum_ms'] <= period <= c['maximum_ms'] for c in chosen)
+                or (step and not math.isclose(period / step, round(period / step), abs_tol=1e-5))):
+            period = default_period(SimpleNamespace(sensors=chosen))
+        numbers = [c['number'] for c in chosen]
+        values = {n: [] for n in numbers}
+        device.start(numbers, period)
+        try:
+            began = time.monotonic()
+            deadline = began + max(3, ZERO_SECONDS + 4 * period / 1000)
+            while time.monotonic() < deadline:
+                for number, readings in device.read().items():
+                    if number in values:
+                        values[number].extend(r.value if isinstance(r, Reading) else r for r in readings)
+                enough = all(len([v for v in vals if math.isfinite(v)]) >= ZERO_MIN_SAMPLES for vals in values.values())
+                if enough and time.monotonic() - began >= ZERO_SECONDS:
+                    break
+                self.loop.run_until_complete(asyncio.sleep(0.01))
+        finally:
+            device.stop()
+        offsets = {}
+        for number, vals in values.items():
+            finite = [v for v in vals if math.isfinite(v)]
+            if len(finite) < ZERO_MIN_SAMPLES:
+                raise RuntimeError(f'{device.name} sent too few readings to zero. Check its connection and try again.')
+            offsets[number] = sum(finite) / len(finite)
+        self.zeros[device_id] = offsets
+        return self.snapshot()
+
+    def clear_calibration(self, device_id):
+        self.require_idle()
+        device = self.devices.get(device_id)
+        if not device:
+            raise ValueError('Device not found.')
+        if hasattr(device, 'clear_calibration'):
+            if not device.connected:
+                raise ValueError('Connect the device first.')
+            device.clear_calibration()
+        self.zeros.pop(device_id, None)
         return self.snapshot()
 
     def expire(self):
@@ -308,7 +407,8 @@ class Lab:
                     series_id = f"{key}/{sensor['number']}"
                     self.series[series_id] = dict(id=series_id, device_id=key, device=self.display_name(device),
                         hardware_name=device.name, serial=getattr(device, 'serial', None),
-                        name=sensor['name'], unit=sensor['unit'], demo=device.demo)
+                        name=sensor['name'], unit=sensor['unit'], demo=device.demo,
+                        zero_offset=self.zeros.get(key, {}).get(sensor['number']))
                     self.counts[series_id] = 0
         self.recording = True
         return self.snapshot()
@@ -319,6 +419,7 @@ class Lab:
             if not device.connected:
                 raise RuntimeError(f'{device.name} disconnected. Collected data is preserved.')
             readings = device.read()
+            zeros = self.zeros.get(key, {})
             for number, values in readings.items():
                 series_id = f'{key}/{number}'
                 if series_id not in self.counts:
@@ -331,6 +432,7 @@ class Lab:
                     else:
                         value = reading
                         t = self.offsets[key] + self.counts[series_id] * self.periods[key] / 1000
+                    value -= zeros.get(number, 0)
                     if not math.isfinite(t) or t < self.offsets[key] or t < self.last_times.get(series_id, t):
                         raise RuntimeError(f'{device.name} reported invalid sample timing. Collection stopped.')
                     self.last_times[series_id] = t
@@ -434,6 +536,7 @@ class Lab:
                 rssi=d.rssi, demo=d.demo, connected=d.connected,
                 driver=d.driver, family=d.family, timing=getattr(d, 'timing', None),
                 battery=d.battery, charging=d.charging, sensors=copy.deepcopy(d.sensors),
+                calibration=self.calibration_info(d),
                 selected=self.selected.get(d.id, []), period_ms=self.periods.get(d.id)) for d in self.devices.values()])
 
     def export_csv(self, series_ids=None):

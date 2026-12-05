@@ -100,7 +100,8 @@ def _series(raw):
                   hardware_name=_text(raw.get('hardware_name'), 'series device name', 200),
                   serial=_text(raw.get('serial'), 'series serial', 60, required=False),
                   name=_text(raw.get('name'), 'series name', 120), unit=_text(raw.get('unit'), 'series unit', 40),
-                  demo=raw.get('demo') is True)
+                  demo=raw.get('demo') is True,
+                  zero_offset=None if raw.get('zero_offset') is None else _number(raw['zero_offset'], 'series zero offset'))
     if not series['id'].startswith(series['device_id'] + '/'):
         raise ValueError('Invalid series ID in experiment file.')
     return series

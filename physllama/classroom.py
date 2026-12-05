@@ -179,7 +179,7 @@ class Classroom:
                 self.require_owner(group, kwargs['device_id'])
                 await group.lab.call('release', **kwargs)
                 self.owners.pop(kwargs['device_id'], None)
-            elif action in ('rename', 'battery'):
+            elif action in ('rename', 'battery', 'calibrate', 'clear_calibration'):
                 self.require_owner(group, kwargs['device_id'])
                 await group.lab.call(action, **kwargs)
             elif action in ('start', 'configure'):

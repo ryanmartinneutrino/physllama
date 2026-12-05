@@ -205,6 +205,14 @@ def create_app(lab=None, on_shutdown=None, server_mode=False, multi_mode=False, 
     async def battery(body: DeviceRequest, request: Request):
         return await execute('battery', request, **body.model_dump())
 
+    @app.post('/api/calibrate')
+    async def calibrate(body: DeviceRequest, request: Request):
+        return await execute('calibrate', request, **body.model_dump())
+
+    @app.post('/api/clear-calibration')
+    async def clear_calibration(body: DeviceRequest, request: Request):
+        return await execute('clear_calibration', request, **body.model_dump())
+
     @app.post('/api/configure')
     async def configure(body: Configuration, request: Request):
         return await execute('configure', request, **body.model_dump())

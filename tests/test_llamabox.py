@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from physllama.acquisition import Lab, default_period
-from physllama.devices.llamabox import (ACCEL_SCALE, GYRO_SCALE, IMU, OLD_ACCEL, SERVICE, STATUS,
+from physllama.devices.llamabox import (ACCEL_SCALE, CONTROL, GYRO_SCALE, IMU, OLD_ACCEL, SERVICE, STATUS,
                                         LlamaboxDevice, LlamaboxDriver, parse_imu, parse_status)
 from physllama.hardware import DeviceRegistry, default_registry
 
@@ -25,8 +25,9 @@ def imu_packet(ms, accel=(0, 0, 4096), gyro=(0, 0, 0)):
 class FakeBox:
     """Fake BleakClient for a Llamabox: the test pushes IMU notifications."""
     instances = []
-    firmware = '0.2'
+    firmware = '0.3'
     fail_connect = 0
+    moving = False
 
     def __init__(self, target, disconnected_callback=None):
         self.target = target
@@ -35,7 +36,8 @@ class FakeBox:
         self.is_connected = False
         self.notify = {}
         self.status = struct.pack('<HBB', 3872, 50, 0b011)
-        chars = {STATUS} | ({IMU} if self.firmware == '0.2' else {OLD_ACCEL})
+        chars = {STATUS} | {'0.1': {OLD_ACCEL}, '0.2': {IMU}, '0.3': {IMU, CONTROL}}[self.firmware]
+        self.writes = []
         self.services = SimpleNamespace(get_characteristic=lambda uuid: uuid if uuid in chars else None)
         self.instances.append(self)
 
@@ -54,6 +56,16 @@ class FakeBox:
         assert threading.get_ident() == self.owner
         self.notify[uuid] = callback
 
+    async def write_gatt_char(self, uuid, data, response=None):
+        assert uuid == CONTROL and response is True
+        self.writes.append(bytes(data))
+        mv, pct, flags = struct.unpack('<HBB', self.status)
+        if data[0] == 1:
+            flags = (flags & ~0x28) | (0x20 if self.moving else 0x08)
+        elif data[0] == 2:
+            flags &= ~0x28
+        self.status = struct.pack('<HBB', mv, pct, flags)
+
     async def stop_notify(self, uuid):
         self.notify.pop(uuid, None)
 
@@ -70,7 +82,7 @@ class FakeBox:
 
 @pytest.fixture
 def box(monkeypatch):
-    FakeBox.instances, FakeBox.firmware, FakeBox.fail_connect = [], '0.2', 0
+    FakeBox.instances, FakeBox.firmware, FakeBox.fail_connect, FakeBox.moving = [], '0.3', 0, False
     monkeypatch.setattr('physllama.devices.llamabox.BleakClient', FakeBox)
     monkeypatch.setattr('physllama.devices.llamabox.REQUIRES_LOCAL_DISCOVERY', False)
     monkeypatch.setattr(LlamaboxDevice, 'RETRY_DELAY', 0)
@@ -101,9 +113,9 @@ def test_packet_decoding():
     assert values[7] == pytest.approx(math.radians(-100))
     assert ACCEL_SCALE * 4096 == pytest.approx(9.80665) and GYRO_SCALE * 32.8 == pytest.approx(math.pi / 180)
     assert parse_imu(b'\x00' * 15) is None
-    assert parse_status(struct.pack('<HBB', 3872, 50, 0b011)) == (50, True)
-    assert parse_status(struct.pack('<HBB', 6, 0, 0b111)) == (None, False)  # USB only, no cell
-    assert parse_status(b'') == (None, False)
+    assert parse_status(struct.pack('<HBB', 3872, 50, 0b011)) == (50, True, 0b011)
+    assert parse_status(struct.pack('<HBB', 6, 0, 0b001111)) == (None, False, 0b001111)  # USB only, no cell
+    assert parse_status(b'') == (None, False, 0)
 
 
 def test_stream_uses_device_clock_worker_thread_and_battery(box):
@@ -196,3 +208,48 @@ def test_lab_records_llamabox_and_detects_disconnect(box, monkeypatch):
             lab.tick()
     finally:
         device.close()
+
+
+def test_gyro_calibration_is_done_and_stored_by_the_box(box, monkeypatch):
+    monkeypatch.setattr('physllama.devices.llamabox.asyncio.sleep', fast_sleep)
+    device = LlamaboxDevice(*scanned())
+    lab = Lab(DeviceRegistry((LlamaboxDriver(),)))
+    try:
+        lab.loop = asyncio.new_event_loop()
+        lab.attach(device)
+        info = lab.snapshot()['devices'][0]['calibration']
+        assert (info['label'], info['kind'], info['calibrated']) == ('Calibrate gyroscope', 'device', False)
+        assert lab.zeroable(device) == []  # the box corrects itself; no software zero on top
+        box.moving = True
+        with pytest.raises(ValueError, match='moved during calibration'):
+            lab.calibrate(device.id)
+        box.moving = False
+        lab.calibrate(device.id)
+        assert box.instances[-1].writes == [b'\x01', b'\x01']
+        info = lab.snapshot()['devices'][0]['calibration']
+        assert info['calibrated'] and info['clearable'] and 'saved on the box' in info['status']
+        lab.clear_calibration(device.id)
+        assert box.instances[-1].writes[-1] == b'\x02'
+        assert not lab.snapshot()['devices'][0]['calibration']['calibrated']
+    finally:
+        device.close()
+
+
+def test_firmware_0_2_cannot_calibrate(box):
+    box.firmware = '0.2'
+    device = LlamaboxDevice(*scanned())
+    try:
+        device.open()
+        assert device.calibration['available'] is False
+        assert '0.3.0' in device.calibration['status']
+        with pytest.raises(ValueError, match='0.3.0'):
+            device.calibrate()
+    finally:
+        device.close()
+
+
+_real_sleep = asyncio.sleep
+
+
+async def fast_sleep(delay, *args):
+    await _real_sleep(min(delay, 0.001), *args)

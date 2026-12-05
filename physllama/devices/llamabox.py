@@ -1,7 +1,8 @@
 """Llamabox: the PhysLlama BLE motion sensor (ESP32-C3 + MPU-6050, ESPHome).
 
 Firmware and protocol: github.com/ryanmartinneutrino/llamabox (firmware/),
-version 0.2.0 or later (acceleration and angular velocity).
+version 0.2.0 or later (acceleration and angular velocity); 0.3.0 or later
+calibrates the gyroscope on request and stores the offsets on the box.
 The box streams one notification per sample at a fixed 50 Hz, each stamped
 with the device clock, so sample times keep the device's spacing rather than
 Bluetooth delivery jitter. Slower intervals keep every Nth sample here.
@@ -24,12 +25,14 @@ from .base import Reading
 SERVICE = '76c42397-be59-4d39-9ea7-f73cdb177897'
 STATUS = 'c86c9859-8f4d-4757-b97c-f1f30acea65c'   # u16 mV, u8 %, u8 flags
 IMU = '830c5989-bbde-495e-bfb9-7ff98dbaa5f1'      # u32 ms, i16 ax ay az, i16 gx gy gz (raw)
+CONTROL = '5d7a2c64-3f1e-4b9a-8c55-9a0f6b2de1b0'  # write u8: 0x01 calibrate gyro, 0x02 clear
 OLD_ACCEL = '0e7a1f52-3c4b-4d8e-9a61-2f5b8c0d7d31'  # firmware 0.1.x, acceleration only
 ACCEL_SCALE = 9.80665 / 4096                      # ±8 g range: m/s² per count
 GYRO_SCALE = math.pi / 180 / 32.8                 # ±1000 °/s range: rad/s per count
 NATIVE_MS = 20          # firmware sample_interval
 NO_BATTERY_MV = 2500    # below this the divider sees no cell (USB only)
 FLAG_CHARGING = 0x02
+FLAG_GYRO_CALIBRATED, FLAG_CALIBRATING, FLAG_CALIBRATION_FAILED = 0x08, 0x10, 0x20
 REQUIRES_LOCAL_DISCOVERY = sys.platform == 'darwin'
 CHANNELS = [(1, 'Acceleration X', 'm/s²'), (2, 'Acceleration Y', 'm/s²'), (3, 'Acceleration Z', 'm/s²'),
             (4, 'Acceleration resultant', 'm/s²'), (5, 'Angular velocity X', 'rad/s'),
@@ -47,13 +50,13 @@ def parse_imu(data):
 
 
 def parse_status(data):
-    """Return (battery percent or None without a cell, charging)."""
+    """Return (battery percent or None without a cell, charging, flags)."""
     if len(data) != 4:
-        return None, False
+        return None, False, 0
     mv, percent, flags = struct.unpack('<HBB', bytes(data))
     if mv < NO_BATTERY_MV or percent > 100:
-        return None, False
-    return percent, bool(flags & FLAG_CHARGING)
+        return None, False, flags
+    return percent, bool(flags & FLAG_CHARGING), flags
 
 
 class FirmwareError(RuntimeError):
@@ -79,6 +82,8 @@ class LlamaboxDevice:
         self.sensors = [dict(number=n, name=name, unit=unit, minimum_ms=NATIVE_MS, maximum_ms=10000,
                              step_ms=NATIVE_MS, excluded_channels=[], supported=True) for n, name, unit in CHANNELS]
         self.battery, self.charging = None, False
+        self._flags = 0
+        self._can_calibrate = False
         self.acquisition_note = ('The Llamabox samples at 50 Hz; slower intervals keep every Nth sample. '
                                  'Axes match the arrows printed on the box.')
         self.client = None
@@ -153,6 +158,7 @@ class LlamaboxDevice:
                     raise FirmwareError(f'{self.name} runs ' + ('old Llamabox firmware (0.1.x). ' if old else
                                         'firmware without the motion stream. ') +
                                         'Update it to 0.2.0 or later (see the Llamabox firmware README).')
+                self._can_calibrate = self.client.services.get_characteristic(CONTROL) is not None
                 self._on_status(None, self._run(self.client.read_gatt_char(STATUS), min(5, left())))
                 self._run(self.client.start_notify(STATUS, self._on_status), min(5, left()))
                 # Subscribe once: re-subscribing at each Start loses the first
@@ -177,7 +183,7 @@ class LlamaboxDevice:
         self._ready = False
 
     def _on_status(self, characteristic, data):
-        self.battery, self.charging = parse_status(data)
+        self.battery, self.charging, self._flags = parse_status(data)
 
     def _on_imu(self, characteristic, data):
         if not self._recording:
@@ -213,6 +219,55 @@ class LlamaboxDevice:
             self._error = RuntimeError(f'{self.name}: sample buffer is full; collection stopped '
                                        'without dropping older data.')
             self._recording = False
+
+    # ---- gyroscope calibration (firmware 0.3.0+), stored on the box
+    @property
+    def calibration(self):
+        if not self.connected:
+            return None
+        if not self._can_calibrate:
+            return dict(label='Calibrate gyroscope', kind='device', available=False, calibrated=False, clearable=False,
+                        status='Needs Llamabox firmware 0.3.0 or later.', help='')
+        calibrated = bool(self._flags & FLAG_GYRO_CALIBRATED)
+        return dict(label='Calibrate gyroscope', kind='device', available=True,
+                    calibrated=calibrated, clearable=calibrated,
+                    status='Gyroscope calibrated (saved on the box)' if calibrated else 'Gyroscope not calibrated',
+                    help='Lay the box flat and still, then calibrate. It measures the gyroscope offset for '
+                         'about one second and corrects every reading from then on, even after it is turned off.')
+
+    def calibrate(self):
+        self._call('_calibrate')
+
+    def clear_calibration(self):
+        self._call('_clear_calibration')
+
+    def _status_flags(self):
+        self._on_status(None, self._run(self.client.read_gatt_char(STATUS), 5))
+        return self._flags
+
+    def _calibrate(self):
+        if not self.connected:
+            raise RuntimeError(f'Reconnect {self.name} first.')
+        if not self._can_calibrate:
+            raise ValueError(f'{self.name} needs Llamabox firmware 0.3.0 or later to calibrate.')
+        self._run(self.client.write_gatt_char(CONTROL, bytes([0x01]), response=True), 5)
+        # The box averages 50 samples (1 s at 50 Hz), then updates its status.
+        self._loop.run_until_complete(asyncio.sleep(1.1))
+        deadline = time.monotonic() + 4
+        while self._status_flags() & FLAG_CALIBRATING:
+            if time.monotonic() > deadline or not self.connected:
+                raise RuntimeError(f'{self.name} did not finish calibrating. Check that its switch is ON.')
+            self._loop.run_until_complete(asyncio.sleep(.2))
+        if self._flags & FLAG_CALIBRATION_FAILED:
+            raise ValueError(f'{self.name} moved during calibration. Lay it flat and still, then try again.')
+        if not self._flags & FLAG_GYRO_CALIBRATED:
+            raise RuntimeError(f'{self.name} did not report a calibration.')
+
+    def _clear_calibration(self):
+        if not self.connected or not self._can_calibrate:
+            raise ValueError(f'{self.name} has no stored calibration to clear.')
+        self._run(self.client.write_gatt_char(CONTROL, bytes([0x02]), response=True), 5)
+        self._status_flags()
 
     # ---- InputDevice
     def refresh_battery(self):
