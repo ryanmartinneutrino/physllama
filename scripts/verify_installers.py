@@ -18,7 +18,8 @@ def verify_manifest(manifest, read):
         if actual != expected:
             raise RuntimeError(f'Payload checksum mismatch: {filename}')
     for filename in ('app/desktop.py', 'app/physllama/server.py', 'app/physllama/static/app.js',
-                     'app/physllama/devices/pasco.py', 'app/physllama/names.py',
+                     'app/physllama/devices/pasco.py', 'app/physllama/devices/llamabox.py',
+                     'app/physllama/names.py',
                      'app/physllama/classroom.py', 'app/physllama/csv_export.py',
                      'app/physllama/vendor/pasco/pasco_ble_device.py',
                      'app/physllama/vendor/pasco/datasheets.py',

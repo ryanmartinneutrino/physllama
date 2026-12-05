@@ -24,13 +24,15 @@ DEFAULT_PERIOD_MS = 50
 
 
 def default_period(device):
-    """50 ms, moved into the range and granularity every supported channel accepts."""
+    """50 ms (or the device's own default_period_ms), moved into the range and
+    granularity every supported channel accepts."""
+    preferred = getattr(device, 'default_period_ms', None) or DEFAULT_PERIOD_MS
     sensors = [s for s in device.sensors if s['supported']]
     if not sensors:
-        return DEFAULT_PERIOD_MS
+        return preferred
     low = max(10, *(s['minimum_ms'] for s in sensors))
     high = min(10000, *(s['maximum_ms'] for s in sensors))
-    period = min(max(DEFAULT_PERIOD_MS, low), max(low, high))
+    period = min(max(preferred, low), max(low, high))
     steps = [s['step_ms'] for s in sensors if s['step_ms'] > 0]
     if steps:
         step = max(steps)

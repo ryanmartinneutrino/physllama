@@ -3,6 +3,7 @@ from bleak import BleakScanner
 
 from .devices.base import BluetoothDriver
 from .devices.godirect import GoDirectDriver
+from .devices.llamabox import LlamaboxDriver
 from .devices.pasco import PascoDriver
 
 
@@ -34,4 +35,4 @@ class DeviceRegistry:
 
 def default_registry():
     # Add a driver here only once its discovery and acquisition are implemented.
-    return DeviceRegistry((GoDirectDriver(), PascoDriver()))
+    return DeviceRegistry((GoDirectDriver(), PascoDriver(), LlamaboxDriver()))
