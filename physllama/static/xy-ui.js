@@ -5,6 +5,11 @@ const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const number = value => Number.isFinite(value) ? Number(value.toPrecision(7)).toString() : '—';
 const label = s => `${s.device} · ${s.name} (${s.unit || 'unitless'})`;
 const table = (headers, rows) => `<div class="analysis-scroll"><table><thead><tr>${headers.map(h => `<th scope="col">${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+// Every plot with error bars draws a solid, outlined point at each value plus its error bar.
+export const errorPoints = (errorY, color = '#314c61') => ({
+  marker: {symbol: 'circle', size: 8, color, opacity: 1, line: {color: '#ffffff', width: 1}},
+  error_y: {...errorY, visible: true, color: '#314c61', thickness: 1.5, width: 4},
+});
 const numericInput = input => input.value.trim() ? Number(input.value.trim()) : NaN;
 
 export function attachXY(panel, getContext) {
@@ -70,8 +75,8 @@ export function attachXY(panel, getContext) {
     const stride = Math.max(1, Math.ceil(result.pairs.length / 4000));
     const display = result.pairs.filter((_, i) => i % stride === 0);
     const traces = [{type: 'scatter', mode: 'markers', name: `${esc(ySensor.name)} vs ${esc(xSensor.name)}`,
-      x: display.map(p => p.x), y: display.map(p => p.y), marker: {size: 6, color: ySensor.color},
-      error_y: fit ? {type: 'constant', value: fit.sigma, visible: true} : {visible: false},
+      x: display.map(p => p.x), y: display.map(p => p.y),
+      ...(fit ? errorPoints({type: 'constant', value: fit.sigma}, ySensor.color) : {marker: {size: 6, color: ySensor.color}, error_y: {visible: false}}),
       customdata: display.map(p => [p.run, p.tx, p.ty, p.deltaT]),
       hovertemplate: 'X: %{x:.6g}<br>Y: %{y:.6g}<br>Run %{customdata[0]}<br>X time: %{customdata[1]:.6g} s<br>Y time: %{customdata[2]:.6g} s<br>Δt: %{customdata[3]:.6g} s<extra></extra>'}];
     if (fit) traces.push(fit.trace);

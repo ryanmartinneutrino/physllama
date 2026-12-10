@@ -316,7 +316,17 @@ test('histogram shows mean and standard deviation, fits a Gaussian and handles i
   await expect(modal.locator('.gaussian-message')).toContainText('No significant lack of fit');
   await expect(modal.locator('.gaussian-message')).toContainText('Count χ² (√n errors)');
   await expect(modal.locator('.gaussian-message')).toContainText('Pooled Pearson χ²');
-  expect(await histogram.evaluate(el => el.data[0].error_y.array.every((error, i) => error === Math.sqrt(el.data[0].y[i])))).toBe(true);
+  expect(await histogram.evaluate(el => el.data.some(trace => trace.error_y?.visible))).toBe(false);
+  await modal.getByRole('button', {name: 'Show error bars'}).click();
+  await expect(modal.getByRole('button', {name: 'Hide error bars'})).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => histogram.evaluate(el => el.data.length)).toBe(3);
+  expect(await histogram.evaluate(el => {
+    const points = el.data[2];
+    return points.mode === 'markers' && points.marker.symbol === 'circle' && points.marker.size >= 8
+      && points.error_y.visible && points.error_y.array.every((error, i) => error === Math.sqrt(points.y[i]))
+      && points.y.every((count, i) => count === el.data[0].y[i]);
+  })).toBe(true);
+  await modal.getByRole('button', {name: 'Hide error bars'}).click();
   const parameters = modal.locator('.gaussian-results table').first().locator('tbody tr');
   expect(Number(await parameters.nth(0).locator('td').nth(1).innerText())).toBeCloseTo(5, 0);
   expect(Number(await parameters.nth(1).locator('td').nth(1).innerText())).toBeCloseTo(2, 0);

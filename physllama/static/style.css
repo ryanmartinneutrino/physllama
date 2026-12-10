@@ -160,6 +160,7 @@
 .histogram-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin: 16px 0 10px; }
 .histogram-controls label { display: flex; flex: 1 1 130px; min-width: 0; flex-direction: column; gap: 6px; font-size: 12px; }
 .histogram-error { color: #a33d34; }
+.histogram-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .histogram-error:empty { display: none; }
 @media (max-width: 800px) {
   .graph-analysis { padding: 12px 13px; }

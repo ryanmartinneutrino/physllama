@@ -1,5 +1,5 @@
 import {fitGaussian} from './gaussian.mjs';
-import {attachXY} from './xy-ui.js';
+import {attachXY, errorPoints} from './xy-ui.js';
 import {samplesInRange, statistics, histogram, MAX_HISTOGRAM_BINS, fitModels} from './analysis.mjs';
 const $ = (selector, root) => root.querySelector(selector);
 const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -21,7 +21,7 @@ export function attachAnalysis(graph, getContext, changeScope) {
   const scope = $('.data-scope', root); scope.value = graph.scope;
   let context, signature = '', sensorSignature = '', runSignature = '', page = 0, rows = [], fitShown = false;
   let histogramDialog = null, histogramSensor = null, histogramOptions = null, fitInput = null;
-  let histogramState = null, gaussian = null, histogramVersion = 0, histogramDirty = false;
+  let histogramState = null, gaussian = null, histogramVersion = 0, histogramDirty = false, histogramErrors = false;
   const dataKey = () => JSON.stringify([context.generation, context.recording, context.run, graph.scope, context.channels.map(s => [s.id, s.name, s.device, s.unit])]);
   const visible = s => samplesInRange(s.samples, context.range);
   const invalidateFit = () => {
@@ -72,12 +72,14 @@ export function attachAnalysis(graph, getContext, changeScope) {
     if (!histogramDialog?.open || !histogramState) return;
     const {sensor, bins, included} = histogramState;
     const traces = [{type: 'bar', x: bins.centers, y: bins.counts, width: bins.width,
-      error_y: {type: 'data', array: bins.counts.map(Math.sqrt), visible: true, color: '#314c61', thickness: 1, width: 3},
       marker: {color: sensor.color}, customdata: bins.centers.map(x => [x - bins.width / 2, x + bins.width / 2]),
       hovertemplate: 'Range: %{customdata[0]:.5g}–%{customdata[1]:.5g}<br>Count: %{y}<extra></extra>'}];
     if (gaussian) traces.push({type: 'scatter', mode: 'lines', name: 'Gaussian expected counts', x: bins.centers, y: gaussian.expected,
       line: {color: gaussian.status === 'poor' ? '#a45d2b' : '#314c61', width: 2, dash: gaussian.status === 'poor' ? 'dash' : 'solid'},
       hovertemplate: 'Gaussian expected count: %{y:.5g}<extra></extra>'});
+    if (histogramErrors) traces.push({type: 'scatter', mode: 'markers', name: 'Count ± √n', x: bins.centers, y: bins.counts,
+      ...errorPoints({type: 'data', array: bins.counts.map(Math.sqrt)}),
+      hovertemplate: 'Count: %{y} ± %{error_y.array:.3g}<extra></extra>'});
     try {
       await Plotly.react($('.histogram-plot', histogramDialog), traces, {
         margin: {t: 20, b: 60, l: 60, r: 20}, showlegend: false,
@@ -108,9 +110,14 @@ export function attachAnalysis(graph, getContext, changeScope) {
       $('.gaussian-fit', histogramDialog).disabled = histogramDirty || included.length === 0;
       $('h2', histogramDialog).textContent = `${sensor.name} histogram`;
       $('.histogram-note', histogramDialog).textContent = `${label(sensor)} · ${samples.length} samples · ${included.length} in histogram · ${samples.length - included.length} outside value range · ${bins.counts.length} equal-width bins · ${rangeText()}`;
-      $('.histogram-summary', histogramDialog).textContent = `Mean = ${number(stats.mean)} ${sensor.unit} · Standard deviation = ${number(stats.stddev)} ${sensor.unit} · Based on the ${included.length} values inside this histogram’s range. Spread uses N samples; count error bars are ±√n (zero for empty bins).`;
+      $('.histogram-summary', histogramDialog).textContent = `Mean = ${number(stats.mean)} ${sensor.unit} · Standard deviation = ${number(stats.stddev)} ${sensor.unit} · Based on the ${included.length} values inside this histogram’s range. Spread uses N samples; count error bars, when shown, are ±√n (zero for empty bins).`;
       await drawHistogram();
     } catch (error) { errorMessage.textContent = error.message; }
+  }
+  function syncErrorButton() {
+    const button = $('.histogram-errors', histogramDialog);
+    button.setAttribute('aria-pressed', String(histogramErrors));
+    button.textContent = histogramErrors ? 'Hide error bars' : 'Show error bars';
   }
   function rangeText() {
     return context.range ? `${number(Math.min(...context.range))}–${number(Math.max(...context.range))} s` : 'Full time range';
@@ -181,13 +188,16 @@ export function attachAnalysis(graph, getContext, changeScope) {
     const button = event.target.closest('[data-sensor]');
     if (!button) return;
     histogramSensor = button.dataset.sensor;
-    histogramOptions = null; histogramState = null; histogramDirty = false; histogramVersion++;
+    histogramOptions = null; histogramState = null; histogramDirty = false; histogramErrors = false; histogramVersion++;
     if (!histogramDialog) {
       histogramDialog = document.createElement('dialog'); histogramDialog.className = 'histogram-dialog';
       histogramDialog.setAttribute('aria-labelledby', `histogram-title-${graph.id}`);
-      histogramDialog.innerHTML = `<h2 id="histogram-title-${graph.id}"></h2><p class="histogram-note small muted"></p><p class="histogram-summary small"></p><form class="histogram-controls" novalidate><label>Minimum value<input name="min" type="text" inputmode="decimal" required></label><label>Maximum value<input name="max" type="text" inputmode="decimal" required></label><label>Number of bins<input name="bins" type="text" inputmode="numeric" required></label><button class="button primary" type="submit">Redraw</button></form><p class="small muted">Range limits use the sensor’s units and include both endpoints. Values outside the range are excluded. Choose 1–${MAX_HISTOGRAM_BINS} bins.</p><p class="histogram-error small" role="alert"></p><div class="histogram-plot"></div><button class="button gaussian-fit" type="button">Fit Gaussian</button><p class="gaussian-message small" role="status"></p><div class="gaussian-results" hidden></div><div class="dialog-actions"><button class="button histogram-close">Close histogram</button></div>`;
+      histogramDialog.innerHTML = `<h2 id="histogram-title-${graph.id}"></h2><p class="histogram-note small muted"></p><p class="histogram-summary small"></p><form class="histogram-controls" novalidate><label>Minimum value<input name="min" type="text" inputmode="decimal" required></label><label>Maximum value<input name="max" type="text" inputmode="decimal" required></label><label>Number of bins<input name="bins" type="text" inputmode="numeric" required></label><button class="button primary" type="submit">Redraw</button></form><p class="small muted">Range limits use the sensor’s units and include both endpoints. Values outside the range are excluded. Choose 1–${MAX_HISTOGRAM_BINS} bins.</p><p class="histogram-error small" role="alert"></p><div class="histogram-plot"></div><div class="histogram-actions"><button class="button histogram-errors" type="button" aria-pressed="false">Show error bars</button><button class="button gaussian-fit" type="button">Fit Gaussian</button></div><p class="gaussian-message small" role="status"></p><div class="gaussian-results" hidden></div><div class="dialog-actions"><button class="button histogram-close">Close histogram</button></div>`;
       document.body.append(histogramDialog);
       $('.histogram-close', histogramDialog).addEventListener('click', () => histogramDialog.close());
+      $('.histogram-errors', histogramDialog).addEventListener('click', () => {
+        histogramErrors = !histogramErrors; syncErrorButton(); drawHistogram();
+      });
       $('.histogram-controls', histogramDialog).addEventListener('submit', event => {
         event.preventDefault();
         const options = Object.fromEntries(['min', 'max', 'bins'].map(key => {
@@ -225,7 +235,7 @@ export function attachAnalysis(graph, getContext, changeScope) {
       });
       histogramDialog.addEventListener('close', () => { histogramVersion++; Plotly.purge($('.histogram-plot', histogramDialog)); });
     }
-    histogramDialog.showModal(); renderHistogram();
+    syncErrorButton(); histogramDialog.showModal(); renderHistogram();
   });
   $('.fit-form', root).addEventListener('input', () => { invalidateFit(); updateUnit(); });
   $('.fit-form', root).addEventListener('submit', async event => {
@@ -252,8 +262,8 @@ export function attachAnalysis(graph, getContext, changeScope) {
       const stride = Math.max(1, Math.ceil(samples.length / 2000));
       const display = samples.filter((_, i) => i % stride === 0);
       await Plotly.react(preview, [{type: 'scatter', mode: 'markers', name: esc(sensor.name),
-        x: display.map(p => p.t), y: display.map(p => p.value), marker: {color: sensor.color, size: 5},
-        error_y: {type: 'constant', value: sigma, visible: true}},
+        x: display.map(p => p.t), y: display.map(p => p.value),
+        ...errorPoints({type: 'constant', value: sigma}, sensor.color)},
       {type: 'scatter', mode: 'lines', name: 'Fit', x, y: x.map(result.predict), line: {color: '#314c61', width: 2}}], {
         margin: {t: 30, l: 65, r: 20, b: 55}, showlegend: true, legend: {orientation: 'h', y: 1.15},
         xaxis: {title: {text: 'Time since first Start (s)'}, range: [low, high]}, yaxis: {title: {text: sensor.unit || 'Value'}},
